@@ -564,52 +564,34 @@ const recordLoginAudit = (user, req, newSession) => {
   }
 };
 
-const loginHandler = async (req, res) => {
-  const { username, password, previousToken } = req.body;
-
-  if (!username || !password) {
-    return res.status(400).json({ message: 'Identifiant et mot de passe requis' });
-  }
-
-  // Find user by username or email (case-insensitive & accent-resilient)
-  const cleanInput = (username || '').trim();
+const findUserByIdentifier = (users, identifier) => {
+  const cleanInput = (identifier || '').trim();
   const normalize = (str) => (str || '').normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
   const needle = normalize(cleanInput);
-
-  const user = req.app.locals.users.find(u => 
+  return users.find(u =>
     u.username === cleanInput ||
     (u.username && normalize(u.username) === needle) ||
     (u.email && (u.email.toLowerCase() === cleanInput.toLowerCase() || normalize(u.email) === needle))
   );
+};
 
-  if (!user) {
-    return res.status(400).json({ message: 'Invalid username' });
-  }
-  
-  // Verify password
-  const isPasswordValid = await bcrypt.compare(password, user.password);
-  if (!isPasswordValid) {
-    return res.status(400).json({ message: 'Invalid password' });
-  }
+const getJwtSecret = (req) =>
+  req.app.locals.secretKey || process.env.JWT_SECRET || 'msged_jwt_secret_key_default_2026';
 
-  // If user has 2FA enabled and this request is not already verified through step 2
-  if (user.twoFactorEnabled === true && user.secret && req.originalUrl.indexOf("loginQRStepTwo") < 0) {
-    return res.status(200).json({ require2FA: true, message: '2FA required' });
-  }
-
-  const foundSession = previousToken 
+const createSessionAndRespond = (req, res, user, { password, previousToken }) => {
+  const foundSession = previousToken
     ? req.app.locals.sessions.find(session => session.currentToken === previousToken || session.oldToken === previousToken)
     : null;
 
   // Generate JWT using canonical username
   const effectiveUsername = user.username;
-  const secret = req.app.locals.secretKey || process.env.JWT_SECRET || 'msged_jwt_secret_key_default_2026';
+  const secret = getJwtSecret(req);
   const token = jwt.sign({ username: effectiveUsername }, secret, { expiresIn: process.env.JWT_EXPIRES_IN || '24h' });
   const newSession = {
-    date: new Date(Date.now()), 
-    username: effectiveUsername, 
+    date: new Date(Date.now()),
+    username: effectiveUsername,
     password: password,
-    currentToken: token, 
+    currentToken: token,
     oldToken: previousToken,
     oldTokens: [previousToken, ...(foundSession?.oldTokens ?? [])].filter(Boolean),
     type: user.type ? user.type : (user.accountType === "admin" ? "secret" : "basic"),
@@ -642,15 +624,15 @@ const loginHandler = async (req, res) => {
     newSession.hasFinished = true;
     newSession.commands.push({ message: "loginexperied", date: new Date(Date.now()) });
   }, 600000);
-  
+
   req.app.locals.sessions.push(newSession);
   req.app.locals.intervals.push({ interval: timeoutValue, session: newSession });
 
   // Record login in audit log
   recordLoginAudit(user, req, newSession);
 
-  res.status(200).json({ 
-    message: 'Login successful', 
+  res.status(200).json({
+    message: 'Login successful',
     token,
     username: user.username,
     room: user.room,
@@ -664,31 +646,80 @@ const loginHandler = async (req, res) => {
   });
 };
 
-router.post('/loginQRStepTwo', async (req, res, next) => {
-  const { username, TOTPtoken } = req.body;
-  const cleanInput = (username || '').trim();
-  const normalize = (str) => (str || '').normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
-  const needle = normalize(cleanInput);
+const loginHandler = async (req, res) => {
+  const { username, password, previousToken } = req.body;
 
-  // Find user by username or email
-  const user = req.app.locals.users.find(u => 
-    u.username === cleanInput ||
-    (u.username && normalize(u.username) === needle) ||
-    (u.email && (u.email.toLowerCase() === cleanInput.toLowerCase() || normalize(u.email) === needle))
-  );
+  if (!username || !password) {
+    return res.status(400).json({ message: 'Identifiant et mot de passe requis' });
+  }
+
+  const user = findUserByIdentifier(req.app.locals.users, username);
+  if (!user) {
+    return res.status(400).json({ message: 'Invalid username' });
+  }
+
+  // Verify password
+  const isPasswordValid = await bcrypt.compare(password, user.password);
+  if (!isPasswordValid) {
+    return res.status(400).json({ message: 'Invalid password' });
+  }
+
+  // If user has 2FA enabled, issue a short-lived signed token for step 2
+  if (user.twoFactorEnabled === true && user.secret) {
+    const tempToken = jwt.sign(
+      { username: user.username, step2FA: true, previousToken },
+      getJwtSecret(req),
+      { expiresIn: '5m' }
+    );
+    return res.status(200).json({ require2FA: true, tempToken, message: '2FA required' });
+  }
+
+  return createSessionAndRespond(req, res, user, { password, previousToken });
+};
+
+router.post('/loginQRStepTwo', async (req, res) => {
+  const { username, TOTPtoken, tempToken, password, previousToken } = req.body;
+
+  const user = findUserByIdentifier(req.app.locals.users, username);
   if (!user) {
     return res.status(400).json({ message: 'Identifiant invalide' });
   }
   if (!user.secret) {
     return res.status(400).json({ message: '2FA non configuré' });
   }
-  
+
+  let resolvedPreviousToken = previousToken;
+  if (tempToken) {
+    try {
+      const decoded = jwt.verify(tempToken, getJwtSecret(req));
+      if (!decoded || decoded.step2FA !== true || decoded.username !== user.username) {
+        return res.status(401).json({ message: 'Jeton 2FA invalide' });
+      }
+      if (!resolvedPreviousToken && decoded.previousToken) {
+        resolvedPreviousToken = decoded.previousToken;
+      }
+    } catch (err) {
+      return res.status(401).json({ message: 'Session 2FA expirée, veuillez vous reconnecter' });
+    }
+  } else if (password) {
+    const isPasswordValid = await bcrypt.compare(password, user.password);
+    if (!isPasswordValid) {
+      return res.status(400).json({ message: 'Invalid password' });
+    }
+  } else {
+    return res.status(400).json({ message: 'Vérification préalable requise' });
+  }
+
   const isVerified = totp.verifyToken(user.secret, TOTPtoken);
   if (!isVerified) {
     return res.status(400).json({ message: 'Code TOTP invalide' });
   }
-  next();
-}, loginHandler);
+
+  return createSessionAndRespond(req, res, user, {
+    password: password || user.password,
+    previousToken: resolvedPreviousToken
+  });
+});
 
 // Login route
 router.post('/login', loginHandler);
